@@ -1,11 +1,37 @@
 """Thin wrapper around Odoo XML-RPC. All Odoo complexity lives here."""
+import http.client
+import logging
 import time
 import xmlrpc.client
+from datetime import datetime, timedelta, timezone
+
 from app.config import settings
+
+logger = logging.getLogger(__name__)
 
 # Simple in-memory cache with TTL
 _cache: dict[str, tuple[float, any]] = {}
 CACHE_TTL = 30  # seconds
+
+HKT = timezone(timedelta(hours=8))
+
+# Odoo ORM methods that only read data. Anything else is treated as a write.
+READ_ONLY_METHODS = frozenset({
+    "search",
+    "search_read",
+    "search_count",
+    "read",
+    "fields_get",
+    "name_search",
+    "name_get",
+    "read_group",
+    "default_get",
+    "check_access_rights",
+    "exists",
+})
+
+# Transient transport failures that may be retried for read-only calls.
+TRANSIENT_ERRORS = (ConnectionError, OSError, xmlrpc.client.ProtocolError)
 
 
 def _cache_get(key: str):
@@ -20,6 +46,154 @@ def _cache_get(key: str):
 def _cache_set(key: str, val):
     _cache[key] = (time.time(), val)
 
+
+def classify_rpc(method: str) -> str:
+    """Return 'read' for read-only Odoo methods, otherwise 'write'."""
+    if method == "authenticate" or method in READ_ONLY_METHODS:
+        return "read"
+    return "write"
+
+
+def _hkt_timestamp() -> str:
+    return datetime.now(HKT).isoformat(timespec="milliseconds")
+
+
+def _rpc_status(exc: BaseException | None = None, http_status: int | None = None) -> str:
+    """HTTP status on success, otherwise HTTP code or error type. Never includes payloads."""
+    if exc is None:
+        return str(http_status if http_status is not None else 200)
+    if isinstance(exc, xmlrpc.client.ProtocolError):
+        return str(exc.errcode)
+    return type(exc).__name__
+
+
+def _log_rpc(*, timestamp_hkt: str, model: str, method: str, kind: str,
+             duration_ms: float, retries: int, status: str) -> None:
+    # Credentials, domains, and write payloads are intentionally omitted.
+    logger.info(
+        "odoo_rpc timestamp_hkt=%s model=%s method=%s kind=%s duration_ms=%.1f retries=%s status=%s",
+        timestamp_hkt,
+        model,
+        method,
+        kind,
+        duration_ms,
+        retries,
+        status,
+    )
+
+
+class TimeoutTransport(xmlrpc.client.Transport):
+    """HTTP XML-RPC transport with an explicit socket timeout and no blind retry."""
+
+    def __init__(self, timeout: float, use_datetime=False, use_builtin_types=False, *, headers=()):
+        super().__init__(use_datetime=use_datetime, use_builtin_types=use_builtin_types, headers=headers)
+        self.timeout = timeout
+        self.last_status: int | None = None
+
+    def make_connection(self, host):
+        if self._connection and host == self._connection[0]:
+            conn = self._connection[1]
+            conn.timeout = self.timeout
+            return conn
+        chost, self._extra_headers, _x509 = self.get_host_info(host)
+        conn = http.client.HTTPConnection(chost, timeout=self.timeout)
+        self._connection = host, conn
+        return conn
+
+    def request(self, host, handler, request_body, verbose=False):
+        # xmlrpc.client retries RemoteDisconnected / reset connections once.
+        # That retry is unsafe for writes, so the application layer decides.
+        return self.single_request(host, handler, request_body, verbose)
+
+    def single_request(self, host, handler, request_body, verbose=False):
+        self.last_status = None
+        try:
+            http_conn = self.send_request(host, handler, request_body, verbose)
+            resp = http_conn.getresponse()
+            self.last_status = resp.status
+            if resp.status == 200:
+                self.verbose = verbose
+                return self.parse_response(resp)
+        except xmlrpc.client.Fault:
+            raise
+        except Exception:
+            self.close()
+            raise
+
+        if resp.getheader("content-length", ""):
+            resp.read()
+        raise xmlrpc.client.ProtocolError(
+            host + handler,
+            resp.status,
+            resp.reason,
+            dict(resp.getheaders()),
+        )
+
+
+class TimeoutSafeTransport(xmlrpc.client.SafeTransport):
+    """HTTPS XML-RPC transport with an explicit socket timeout and no blind retry."""
+
+    def __init__(self, timeout: float, use_datetime=False, use_builtin_types=False, *, headers=(), context=None):
+        super().__init__(
+            use_datetime=use_datetime,
+            use_builtin_types=use_builtin_types,
+            headers=headers,
+            context=context,
+        )
+        self.timeout = timeout
+        self.last_status: int | None = None
+
+    def make_connection(self, host):
+        if self._connection and host == self._connection[0]:
+            conn = self._connection[1]
+            conn.timeout = self.timeout
+            return conn
+        if not hasattr(http.client, "HTTPSConnection"):
+            raise NotImplementedError("your version of http.client doesn't support HTTPS")
+        chost, self._extra_headers, x509 = self.get_host_info(host)
+        conn = http.client.HTTPSConnection(
+            chost, timeout=self.timeout, context=self.context, **(x509 or {})
+        )
+        self._connection = host, conn
+        return conn
+
+    def request(self, host, handler, request_body, verbose=False):
+        # xmlrpc.client retries RemoteDisconnected / reset connections once.
+        # That retry is unsafe for writes, so the application layer decides.
+        return self.single_request(host, handler, request_body, verbose)
+
+    def single_request(self, host, handler, request_body, verbose=False):
+        self.last_status = None
+        try:
+            http_conn = self.send_request(host, handler, request_body, verbose)
+            resp = http_conn.getresponse()
+            self.last_status = resp.status
+            if resp.status == 200:
+                self.verbose = verbose
+                return self.parse_response(resp)
+        except xmlrpc.client.Fault:
+            raise
+        except Exception:
+            self.close()
+            raise
+
+        if resp.getheader("content-length", ""):
+            resp.read()
+        raise xmlrpc.client.ProtocolError(
+            host + handler,
+            resp.status,
+            resp.reason,
+            dict(resp.getheaders()),
+        )
+
+
+def make_transport(url: str, timeout: float):
+    """Build an HTTP or HTTPS transport that enforces the given timeout."""
+    if url.lower().startswith("https://"):
+        return TimeoutSafeTransport(timeout)
+    return TimeoutTransport(timeout)
+
+
 DELIVERY_PICKING_TYPES = [2, 8, 13, 50]
 COD_PAYMENT_TERMS = {11: "cash", 12: "cheque"}
 WAREHOUSE_NAMES = {2: "HQ", 8: "KT", 13: "YL", 50: "TP"}
@@ -31,35 +205,109 @@ class OdooClient:
         self.db = settings.odoo_db
         self.username = settings.odoo_username
         self.api_key = settings.odoo_api_key
+        self.timeout = float(settings.odoo_timeout)
         self._uid = None
         self._models = None
+        self._common_transport = None
+        self._object_transport = None
+
+    def _proxy(self, path: str, transport_attr: str):
+        transport = make_transport(self.url, self.timeout)
+        setattr(self, transport_attr, transport)
+        return xmlrpc.client.ServerProxy(f"{self.url}{path}", transport=transport)
 
     @property
     def uid(self):
         if self._uid is None:
-            common = xmlrpc.client.ServerProxy(f"{self.url}/xmlrpc/2/common")
-            self._uid = common.authenticate(self.db, self.username, self.api_key, {})
+            self._uid = self._authenticate()
         return self._uid
 
     @property
     def models(self):
         if self._models is None:
-            self._models = xmlrpc.client.ServerProxy(f"{self.url}/xmlrpc/2/object")
+            self._models = self._proxy("/xmlrpc/2/object", "_object_transport")
         return self._models
 
     def _reset_connection(self):
         """Reset cached connection on failure."""
         self._uid = None
         self._models = None
+        self._common_transport = None
+        self._object_transport = None
+
+    def _authenticate(self):
+        def invoke():
+            common = self._proxy("/xmlrpc/2/common", "_common_transport")
+            return common.authenticate(self.db, self.username, self.api_key, {})
+
+        return self._rpc_call("common", "authenticate", invoke, transport_attr="_common_transport")
+
+    def _rpc_call(self, model, method, invoke, transport_attr: str):
+        """Run one XML-RPC call with timeout, latency logging, and read-only retry."""
+        kind = classify_rpc(method)
+        retries_allowed = 1 if kind == "read" else 0
+        attempt = 0
+
+        while True:
+            timestamp_hkt = _hkt_timestamp()
+            started = time.perf_counter()
+            try:
+                result = invoke()
+                duration_ms = (time.perf_counter() - started) * 1000
+                transport = getattr(self, transport_attr, None)
+                http_status = getattr(transport, "last_status", None) if transport is not None else None
+                _log_rpc(
+                    timestamp_hkt=timestamp_hkt,
+                    model=model,
+                    method=method,
+                    kind=kind,
+                    duration_ms=duration_ms,
+                    retries=attempt,
+                    status=_rpc_status(http_status=http_status),
+                )
+                return result
+            except TRANSIENT_ERRORS as exc:
+                duration_ms = (time.perf_counter() - started) * 1000
+                _log_rpc(
+                    timestamp_hkt=timestamp_hkt,
+                    model=model,
+                    method=method,
+                    kind=kind,
+                    duration_ms=duration_ms,
+                    retries=attempt,
+                    status=_rpc_status(exc),
+                )
+                # Drop the stale connection whether or not we retry.
+                self._reset_connection()
+                if attempt >= retries_allowed:
+                    raise
+                attempt += 1
+            except Exception as exc:
+                duration_ms = (time.perf_counter() - started) * 1000
+                _log_rpc(
+                    timestamp_hkt=timestamp_hkt,
+                    model=model,
+                    method=method,
+                    kind=kind,
+                    duration_ms=duration_ms,
+                    retries=attempt,
+                    status=_rpc_status(exc),
+                )
+                raise
 
     def execute(self, model, method, *args, **kwargs):
-        """Execute with 1 automatic retry on connection failure."""
-        try:
-            return self.models.execute_kw(self.db, self.uid, self.api_key, model, method, list(args), kwargs)
-        except (ConnectionError, OSError, xmlrpc.client.ProtocolError) as e:
-            # Connection went stale — reset and retry once
-            self._reset_connection()
-            return self.models.execute_kw(self.db, self.uid, self.api_key, model, method, list(args), kwargs)
+        """Execute an Odoo model method.
+
+        Read-only methods retry once on transient connection / protocol errors.
+        Write methods are never retried automatically: a 502/504 or dropped
+        connection can arrive after Odoo has already committed the write.
+        """
+        def invoke():
+            return self.models.execute_kw(
+                self.db, self.uid, self.api_key, model, method, list(args), kwargs
+            )
+
+        return self._rpc_call(model, method, invoke, transport_attr="_object_transport")
 
     def search_read(self, model, domain, fields, **kwargs):
         return self.execute(model, "search_read", domain, fields=fields, **kwargs)
@@ -182,13 +430,11 @@ class OdooClient:
             else:
                 # Create and process the wizard
                 context = result.get("context", {})
-                wizard_id = self.models.execute_kw(
-                    self.db, self.uid, self.api_key,
-                    wizard_model, "create", [{}], {"context": context}
+                wizard_id = self.execute(
+                    wizard_model, "create", [{}], context=context
                 )
-                self.models.execute_kw(
-                    self.db, self.uid, self.api_key,
-                    wizard_model, "process", [[wizard_id]], {"context": context}
+                self.execute(
+                    wizard_model, "process", [wizard_id], context=context
                 )
 
         # Set delivery date and status

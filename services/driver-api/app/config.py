@@ -10,6 +10,8 @@ class Settings(BaseSettings):
     odoo_db: str = "hlm260321"
     odoo_username: str = ""
     odoo_api_key: str = ""
+    # Seconds to wait for each Odoo XML-RPC request. Override with DRIVER_API_ODOO_TIMEOUT.
+    odoo_timeout: float = 60.0
     upload_max_bytes: int = 10_485_760  # 10MB
     upload_dir: str = "./uploads"
 
