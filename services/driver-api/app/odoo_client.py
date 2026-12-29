@@ -428,10 +428,13 @@ class OdooClient:
             if wizard_id:
                 self.execute(wizard_model, "process", [wizard_id])
             else:
-                # Create and process the wizard
+                # Create and process the wizard.
+                # execute() already packs *args into the execute_kw argument list,
+                # so create takes {} and process takes [wizard_id]. That restores
+                # the original execute_kw payloads: [{}] and [[wizard_id]].
                 context = result.get("context", {})
                 wizard_id = self.execute(
-                    wizard_model, "create", [{}], context=context
+                    wizard_model, "create", {}, context=context
                 )
                 self.execute(
                     wizard_model, "process", [wizard_id], context=context
