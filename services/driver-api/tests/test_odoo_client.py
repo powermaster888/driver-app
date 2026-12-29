@@ -236,3 +236,89 @@ def test_authenticate_uses_timeout_transport_and_is_logged(caplog):
     assert "kind=read" in message
     assert "super-secret-api-key" not in message
     assert "driver@example.com" not in message
+
+
+def test_mark_delivered_wizard_without_res_id_passes_record_id_list():
+    """When button_validate returns a wizard without res_id, process gets [[wizard_id]]."""
+    wizard_id = 55
+    calls = []
+
+    def execute_kw(db, uid, api_key, model, method, args, kwargs):
+        calls.append({"model": model, "method": method, "args": args, "kwargs": kwargs})
+        if method == "read":
+            return [{"id": 99, "state": "assigned"}]
+        if method == "button_validate":
+            return {
+                "res_model": "stock.immediate.transfer",
+                "context": {"active_id": 99},
+            }
+        if method == "create":
+            return wizard_id
+        if method == "process":
+            return True
+        if method == "write":
+            return True
+        raise AssertionError(f"unexpected method {method}")
+
+    client, _models = _client_with_mock_models(execute_kw)
+    client.mark_delivered(99)
+
+    process_calls = [call for call in calls if call["method"] == "process"]
+    assert len(process_calls) == 1
+    assert process_calls[0]["model"] == "stock.immediate.transfer"
+    # execute() wraps *args, so execute_kw must receive [[wizard_id]].
+    assert process_calls[0]["args"] == [[wizard_id]]
+    create_calls = [call for call in calls if call["method"] == "create"]
+    assert create_calls[0]["args"] == [{}]
+
+
+def test_startup_logging_emits_rendered_info_output():
+    """Importing app.main must emit rendered INFO latency logs without secrets."""
+    import subprocess
+    import sys
+    import textwrap
+    from pathlib import Path
+
+    script = textwrap.dedent(
+        """
+        import logging
+        from unittest.mock import Mock
+
+        # Match uvicorn's default: root logger stays at WARNING.
+        logging.getLogger().setLevel(logging.WARNING)
+
+        from app.main import app  # noqa: F401  — startup configures logging
+        from app.odoo_client import OdooClient
+
+        client = OdooClient()
+        client._uid = 7
+        models = Mock()
+        models.execute_kw = Mock(return_value=True)
+        client._models = models
+        client.api_key = "super-secret-api-key"
+        client.username = "driver@example.com"
+        client.write(
+            "stock.picking",
+            [120723],
+            {"x_studio_cash_reference": "SECRET-REF-999", "datas": "BASE64PAYLOAD"},
+        )
+        """
+    )
+    api_root = Path(__file__).resolve().parents[1]
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=api_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    rendered = result.stderr + result.stdout
+    assert result.returncode == 0, rendered
+    assert "INFO:app.odoo_client:odoo_rpc" in rendered
+    assert "method=write" in rendered
+    assert "kind=write" in rendered
+    assert "super-secret-api-key" not in rendered
+    assert "driver@example.com" not in rendered
+    assert "SECRET-REF-999" not in rendered
+    assert "BASE64PAYLOAD" not in rendered
+    assert "120723" not in rendered

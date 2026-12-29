@@ -1,3 +1,5 @@
+import logging
+import sys
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -5,9 +7,33 @@ from app.database import create_tables
 from app.errors import APIError, api_error_handler
 from app.routers import auth as auth_router, jobs as jobs_router, status as status_router, uploads as uploads_router, pod as pod_router, cash as cash_router, sync as sync_router, partial as partial_router, stats as stats_router
 
+ODOO_RPC_LOGGER = "app.odoo_client"
+
+
+def configure_logging() -> None:
+    """Emit application INFO logs under uvicorn's default WARNING root logger.
+
+    uvicorn configures its own loggers and leaves the root logger at WARNING
+    with no application handler. Without this setup, app.odoo_client latency
+    metrics logged at INFO would be dropped during normal startup.
+    """
+    odoo_logger = logging.getLogger(ODOO_RPC_LOGGER)
+    odoo_logger.setLevel(logging.INFO)
+    if not any(getattr(handler, "_driver_api_odoo_rpc", False) for handler in odoo_logger.handlers):
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setLevel(logging.INFO)
+        handler.setFormatter(logging.Formatter("%(levelname)s:%(name)s:%(message)s"))
+        handler._driver_api_odoo_rpc = True
+        odoo_logger.addHandler(handler)
+    # Keep propagate enabled so pytest caplog can still observe records.
+
+
+configure_logging()
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    configure_logging()
     create_tables()
     yield
 
